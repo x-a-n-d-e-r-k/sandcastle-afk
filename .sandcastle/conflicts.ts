@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sh, shq, type GitIdentity } from "./config.js";
@@ -42,9 +42,88 @@ export const mechanicalMerge = (o: {
       try { run("git merge --abort", wt); } catch {}
       return "conflicted";
     }
+    // Union merges can glue a heading to the previous line (#106): fix it inside the merge commit.
+    const fixed = unglueUnionFiles(wt, oldHead, run);
+    if (fixed.length) {
+      for (const f of fixed) run(`git add -- ${shq(f)}`, wt);
+      run(`git ${as} commit -q --amend --no-edit`, wt);
+    }
     run(`git push origin ${shq(`HEAD:refs/heads/${o.branch}`)}`, wt);
     o.onMerged?.(oldHead, run("git rev-parse HEAD", wt).trim());
     return "merged";
+  } finally {
+    try { run(`git worktree remove --force ${shq(wt)}`, o.repo); } catch {}
+    rmSync(wt, { recursive: true, force: true });
+    try { run("git worktree prune", o.repo); } catch {}
+  }
+};
+
+// ---------------------------------------------------------------------------
+// Union merges glue markdown headings to the previous line (#106).
+//
+// Git's union driver concatenates both sides' added blocks with no separator. When each side
+// appended a section, the second block's `## ` heading lands right under the first block's last
+// line. A consumer's heading lint then fails, and every later base merge re-glues it. So after the
+// loop's base merge, every markdown file the merge brought changes into that has the `union` merge
+// attribute gets a blank line before any heading whose previous line is non-blank. Generic: the
+// attribute picks the files, not their names.
+// ---------------------------------------------------------------------------
+
+const MARKDOWN = /\.(md|markdown|mdx)$/i;
+
+/** Insert a blank line before each `##`–`######` heading glued to a non-blank line (outside code fences). */
+export const unglueHeadings = (text: string): string => {
+  const eol = text.includes("\r\n") ? "\r\n" : "\n";
+  const lines = text.split(eol);
+  const out: string[] = [];
+  let fence: string | null = null;
+  lines.forEach((line, i) => {
+    const f = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+    if (f) {
+      if (!fence) fence = f[1];
+      else if (f[1][0] === fence[0] && f[1].length >= fence.length) fence = null;
+    } else if (!fence && i > 0 && /^#{2,6}[ \t]/.test(line) && lines[i - 1].trim() !== "") out.push("");
+    out.push(line);
+  });
+  return out.join(eol);
+};
+
+const unionMerged = (wt: string, file: string, run: Run): boolean => {
+  try { return /: merge: union$/m.test(run(`git check-attr merge -- ${shq(file)}`, wt)); }
+  catch { return false; }
+};
+
+/** Unglue the union-merged markdown files changed since `since` in worktree `wt`; returns the files rewritten. */
+const unglueUnionFiles = (wt: string, since: string, run: Run): string[] =>
+  names(run(`git diff --name-only --diff-filter=ACMR ${shq(since)} HEAD`, wt))
+    .filter((f) => MARKDOWN.test(f) && existsSync(join(wt, f)) && unionMerged(wt, f, run))
+    .filter((f) => {
+      const p = join(wt, f), before = readFileSync(p, "utf8"), after = unglueHeadings(before);
+      if (after === before) return false;
+      writeFileSync(p, after);
+      return true;
+    });
+
+// The agent resolver merges and pushes inside the sandbox, so its merge can't be amended. After
+// it lands, check out the branch in a throwaway host worktree, unglue the union files changed
+// since `since` (the head before the agent ran) and push one follow-up commit. No-op (and nothing
+// pushed) when there is nothing to fix. Returns the files fixed; throws on a git error.
+export const unglueUnionHeadingsOnBranch = (o: {
+  repo: string; branch: string; since: string; identity: GitIdentity; run?: Run;
+}): string[] => {
+  const run = o.run ?? sh;
+  run(`git fetch origin ${shq(o.branch)}`, o.repo);
+  const wt = mkdtempSync(join(tmpdir(), "afk-unglue-"));
+  try {
+    run(`git worktree add --detach ${shq(wt)} ${shq(`origin/${o.branch}`)}`, o.repo);
+    const fixed = unglueUnionFiles(wt, o.since, run);
+    if (fixed.length) {
+      const as = `-c user.name=${shq(o.identity.name)} -c user.email=${shq(o.identity.email)}`;
+      for (const f of fixed) run(`git add -- ${shq(f)}`, wt);
+      run(`git ${as} commit -q -m ${shq("Separate union-merged markdown headings from the line above")}`, wt);
+      run(`git push origin ${shq(`HEAD:refs/heads/${o.branch}`)}`, wt);
+    }
+    return fixed;
   } finally {
     try { run(`git worktree remove --force ${shq(wt)}`, o.repo); } catch {}
     rmSync(wt, { recursive: true, force: true });

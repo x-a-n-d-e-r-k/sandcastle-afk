@@ -8,7 +8,7 @@ import { shouldStop, stopSentinelExists, clearStopSentinel, sleepUnlessStopped }
 import { presses, shieldSigint, shouldSupervise, superviseInOwnGroup, parentGone, CHILD_ENV } from "./soft-stop.js";
 import { uiGate, implementUiBlock, reviewUiBlock, artifactBranch, artifactPrefix, headShaOf, renderedHeads, persistedRenderInputs } from "./ui.js";
 import { rerenderBeforeEscalating, liveRenderAndPublish, carryForwardArtifacts, uiFilesUnchanged, prUiFilesAt } from "./rerender.js";
-import { handleConflict, mechanicalMerge, baseTip, branchContains, baseMergeOverlap, type ConflictResult } from "./conflicts.js";
+import { handleConflict, mechanicalMerge, baseTip, branchContains, baseMergeOverlap, unglueUnionHeadingsOnBranch, type ConflictResult } from "./conflicts.js";
 import { healUntilPushed, type HealPushDeps } from "./heal.js";
 import { priorFindingsBlock, quote, changesRequestedAction } from "./review-gate.js";
 import { closeLinkedIssue, guardedMerge, landedOnBase, assertGitSupportsMergeTree, sameCommitAsBlock, closedIssuePrAction, type IssueCloseDeps } from "./merge-guard.js";
@@ -513,8 +513,17 @@ async function main(): Promise<void> {
               agent: async () => {
                 const sha = baseTip(ROOT, cfg.defaultBranch);
                 syncBranch(branch);
+                const since = sh(`git rev-parse ${shq(`origin/${branch}`)}`);
                 await runGuarded(resolveConflictsOpts(pr.number, branch, issue));
-                return branchContains(ROOT, branch, sha);
+                const resolved = branchContains(ROOT, branch, sha);
+                // The agent's merge applies the same union driver, so it can glue headings too (#106).
+                if (resolved) {
+                  try {
+                    const fixed = unglueUnionHeadingsOnBranch({ repo: ROOT, branch, since, identity: requireGitIdentity(cfg.gitIdentity) });
+                    if (fixed.length) log(`PR #${pr.number}: separated glued headings in union-merged ${fixed.join(", ")}`);
+                  } catch (e) { log(`PR #${pr.number}: could not unglue union-merged headings (${(e as Error).message.split("\n")[0]})`); }
+                }
+                return resolved;
               },
               escalate: (n) => {
                 log(`PR #${pr.number} conflict-resolve cap (${n}/${MAX_HEAL} consecutive) -> escalating to ${L.needsHuman}`);
