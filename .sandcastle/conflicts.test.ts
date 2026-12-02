@@ -292,3 +292,76 @@ test("baseMergeOverlap throws on an unknown commit (the loop then re-reviews)", 
     assert.throws(() => baseMergeOverlap({ repo: fx.host, base: "main", oldHead: "deadbeef", newHead: "deadbeef" }));
   } finally { fx.cleanup(); }
 });
+
+// --- union merges glue markdown headings to the previous line (#106) -------------------------
+
+const { unglueHeadings, unglueUnionHeadingsOnBranch } = await import("./conflicts.js");
+const glued = (md: string) => md.split("\n").some((l, i, a) => /^#{2,6}\s/.test(l) && i > 0 && a[i - 1].trim() !== "");
+
+// Both sides append a `## ` section to a union-merged log. Git's union driver concatenates the two
+// added blocks with no separator, so the second block's heading lands under the first's last line.
+function unionAppends(attrs = "DECISIONS.md merge=union\n", file = "DECISIONS.md") {
+  const fx = fixture({ attrs });
+  writeFileSync(join(fx.seed, file), "# Decisions\n\n## D-1\n- first\n");
+  git(fx.seed, "add -A"); git(fx.seed, "commit -q -m log"); git(fx.seed, "push -q origin HEAD:main");
+  diverge(fx.seed, file, (p) => appendFileSync(p, "\n## D-2 (pr)\n- pr decision\n"), (p) => appendFileSync(p, "\n## D-3 (main)\n- main decision\n"));
+  return fx;
+}
+
+test("union glue reproduces with plain git (sanity: the fixture really glues a heading)", () => {
+  const fx = unionAppends();
+  try {
+    git(fx.seed, "checkout -q agent/issue-1"); git(fx.seed, "merge -q --no-edit main");
+    assert.ok(glued(readFileSync(join(fx.seed, "DECISIONS.md"), "utf8")), "plain union merge glues a heading");
+  } finally { fx.cleanup(); }
+});
+
+test("mechanicalMerge: a union file's glued heading gets its blank line, inside the merge commit", () => {
+  const fx = unionAppends();
+  try {
+    let heads: { oldHead: string; newHead: string } | null = null;
+    assert.equal(mechanicalMerge({ repo: fx.host, branch: "agent/issue-1", base: "main", identity: ID, onMerged: (oldHead, newHead) => { heads = { oldHead, newHead }; } }), "merged");
+    git(fx.host, "fetch -q origin");
+    const md = git(fx.host, "show origin/agent/issue-1:DECISIONS.md");
+    assert.ok(!glued(md), `no glued heading:\n${md}`);
+    assert.match(md, /## D-2 \(pr\)/); assert.match(md, /## D-3 \(main\)/);
+    // Part of the merge: the pushed head is the merge commit itself (two parents), and onMerged saw it.
+    assert.equal(git(fx.host, "rev-list --parents -n 1 origin/agent/issue-1").split(" ").length, 3);
+    assert.equal((heads as unknown as { newHead: string }).newHead, git(fx.host, "rev-parse origin/agent/issue-1"));
+    assert.equal(git(fx.host, "log -1 '--format=%an <%ae>' origin/agent/issue-1"), "dev-bot <dev@bot.example>");
+  } finally { fx.cleanup(); }
+});
+
+test("a log WITHOUT merge=union is not union-merged: it conflicts and goes to the agent, not ungluing", () => {
+  const fx = unionAppends("CHANGELOG.md merge=union\n");
+  try {
+    // No union attribute on DECISIONS.md: both appends now conflict, so the loop hands it to the agent.
+    assert.equal(mechanicalMerge({ repo: fx.host, branch: "agent/issue-1", base: "main", identity: ID }), "conflicted");
+  } finally { fx.cleanup(); }
+});
+
+test("unglueUnionHeadingsOnBranch: after an agent pushed a glued merge, the host adds one fix commit", () => {
+  const fx = unionAppends();
+  try {
+    const since = git(fx.origin, "rev-parse agent/issue-1"); // the head before the agent ran
+    git(fx.seed, "checkout -q agent/issue-1"); git(fx.seed, "merge -q --no-edit main"); git(fx.seed, "push -q origin agent/issue-1");
+    const before = git(fx.origin, "rev-parse agent/issue-1");
+    assert.deepEqual(unglueUnionHeadingsOnBranch({ repo: fx.host, branch: "agent/issue-1", since, identity: ID }), ["DECISIONS.md"]);
+    git(fx.host, "fetch -q origin");
+    assert.equal(git(fx.host, "rev-parse origin/agent/issue-1^"), before, "one commit on top of the agent's merge");
+    assert.ok(!glued(git(fx.host, "show origin/agent/issue-1:DECISIONS.md")));
+    // Idempotent: nothing left to fix, nothing pushed.
+    const after = git(fx.origin, "rev-parse agent/issue-1");
+    assert.deepEqual(unglueUnionHeadingsOnBranch({ repo: fx.host, branch: "agent/issue-1", since, identity: ID }), []);
+    assert.equal(git(fx.origin, "rev-parse agent/issue-1"), after);
+    assert.equal(git(fx.host, "worktree list --porcelain").split("\n").filter((l) => l.startsWith("worktree ")).length, 1);
+  } finally { fx.cleanup(); }
+});
+
+test("unglueHeadings: blank line before a glued heading; first line, blank-preceded and fenced lines untouched", () => {
+  assert.equal(unglueHeadings("# T\n- a\n## B\n- b\n"), "# T\n- a\n\n## B\n- b\n");
+  assert.equal(unglueHeadings("## A\n\n## B\n"), "## A\n\n## B\n");
+  assert.equal(unglueHeadings("x\n```\nfoo\n## not a heading\n```\n"), "x\n```\nfoo\n## not a heading\n```\n");
+  assert.equal(unglueHeadings("a\r\n## B\r\n"), "a\r\n\r\n## B\r\n");
+  assert.equal(unglueHeadings("a\n##nospace\n"), "a\n##nospace\n");
+});
